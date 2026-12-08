@@ -626,7 +626,7 @@ static void build_page(uint8_t skip, uint8_t cols, int pg)
 			for (int i = 0; i < n; i++) {
 				uint32_t bit = (uint32_t)(col + rows[i]);
 
-				if (nodem_fb_lit(fb, bit)) {
+				if (nodem_fb_lit(fb, &display_nodem, bit)) {
 					byte |= row_mask[i];
 				}
 			}

@@ -7,6 +7,7 @@ target_sources(app PRIVATE
     src/main.c
     src/config_store.c
     src/display_task.c
+    src/fx_color.c
     src/heartbeat_task.c
     src/hub75_task.c
     src/log.c

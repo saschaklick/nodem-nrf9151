@@ -98,6 +98,14 @@ static inline int16_t nodem_map_axis(int d, int size, int fb_size, int scale, in
 	return (int16_t)CLAMP(shift + q, INT16_MIN, INT16_MAX);
 }
 
+/* Where the stencil starts: right after the pixels of the *configured*
+ * width x height (nodem-rs's Surface::pixel_buffer_size()), not after a
+ * full 128x64 screen's. */
+static inline uint32_t nodem_stencil_offset(const struct nodem_config *c)
+{
+	return ((uint32_t)c->width * c->height * NODEM_BPP + 7) / 8;
+}
+
 /* Framebuffer size in bytes, pixels and stencil - see NODEM_STENCIL_OFFSET;
  * the same whatever the configured size. Pixels are packed contiguously,
  * row after row, no per-row padding (see nodem-rs's Surface::draw_pixel). */
@@ -168,26 +176,26 @@ static inline void nodem_fb_rgb(const uint8_t *fb, uint32_t i, uint8_t rgb[3])
 }
 
 /* Whether pixel `i` was drawn (stencil bit set) rather than transparent. */
-static inline bool nodem_fb_opaque(const uint8_t *fb, uint32_t i)
+static inline bool nodem_fb_opaque(const uint8_t *fb, const struct nodem_config *c, uint32_t i)
 {
-	return fb[NODEM_STENCIL_OFFSET + (i >> 3)] & (0x80 >> (i & 7));
+	return fb[nodem_stencil_offset(c) + (i >> 3)] & (0x80 >> (i & 7));
 }
 
 /* Pixel `i` as a lit/unlit dot - what a monochrome driver shows: the bit
  * itself at 1 bit/pixel, else lit when its brightness is at least half.
  * Transparent pixels are unlit. */
-static inline bool nodem_fb_lit(const uint8_t *fb, uint32_t i)
+static inline bool nodem_fb_lit(const uint8_t *fb, const struct nodem_config *c, uint32_t i)
 {
 #if NODEM_COLOR
 	uint8_t rgb[3];
 
-	if (!nodem_fb_opaque(fb, i)) {
+	if (!nodem_fb_opaque(fb, c, i)) {
 		return false;
 	}
 	nodem_fb_rgb(fb, i, rgb);
 	return (rgb[0] * 77 + rgb[1] * 151 + rgb[2] * 28) >= 128 * 256;
 #else
-	return nodem_fb_opaque(fb, i) && (fb[i >> 3] & (0x80 >> (i & 7)));
+	return nodem_fb_opaque(fb, c, i) && (fb[i >> 3] & (0x80 >> (i & 7)));
 #endif
 }
 

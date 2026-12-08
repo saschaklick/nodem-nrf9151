@@ -15,6 +15,7 @@
 
 #include "config_store.h"
 #include "display_task.h"
+#include "fx_color.h"
 #include "log.h"
 
 #define TAG "hub75"
@@ -137,71 +138,6 @@ static const char *chip_name(enum hub75_chip chip)
 	return "?";
 }
 
-/* What a colour field paints with: one fixed colour, or an effect - see
- * effect_at() for what each looks like. */
-enum hub75_effect {
-	EFFECT_NONE,
-	EFFECT_PLASMA,
-	EFFECT_STRIPES,
-	EFFECT_WAVE,
-	EFFECT_SCROLL,
-	EFFECT_CYCLE,
-	EFFECT_FADE,
-	EFFECT_FIRE,
-	EFFECT_SPARKLE,
-	EFFECT_RIPPLE,
-	EFFECT_GRADIENT,
-};
-
-#define EFFECT_SPEED_MAX 32
-
-static const struct {
-	const char *name;
-	enum hub75_effect effect;
-	/* How far it moves per frame (FX_FRAME_MS), by default - 0 for one
-	 * that doesn't move (and takes no speed). */
-	uint8_t speed;
-} effects[] = {
-	{ "plasma", EFFECT_PLASMA, 2 },
-	/* What "plasma" used to be called - still read from stored configs,
-	 * stored as "plasma" from then on (the first name is what's
-	 * stored). */
-	{ "rainbow", EFFECT_PLASMA, 2 },
-	{ "stripes", EFFECT_STRIPES, 4 },
-	{ "wave", EFFECT_WAVE, 4 },
-	{ "scroll", EFFECT_SCROLL, 3 },
-	{ "cycle", EFFECT_CYCLE, 3 },
-	{ "fade", EFFECT_FADE, 2 },
-	{ "fire", EFFECT_FIRE, 4 },
-	{ "sparkle", EFFECT_SPARKLE, 4 },
-	{ "ripple", EFFECT_RIPPLE, 4 },
-	{ "gradient", EFFECT_GRADIENT, 0 },
-};
-
-#define PALETTE_MAX   8
-#define SCALE_MAX     32
-/* The pattern's size as it was before <scale> existed. */
-#define SCALE_DEFAULT 8
-
-struct hub75_color {
-	enum hub75_effect effect;
-	/* Effects only: per-frame step, 1-EFFECT_SPEED_MAX (0 for a static
-	 * one). */
-	uint8_t speed;
-	/* Effects only: the 3-bit colours to use, in order (palette_len 0:
-	 * the effect's own - see effect_palette()), and the pattern's size,
-	 * 1-SCALE_MAX (SCALE_DEFAULT: as designed, larger: stretched). */
-	uint8_t palette[PALETTE_MAX];
-	uint8_t palette_len;
-	uint8_t scale;
-	/* EFFECT_NONE only: 0xRRGGBB. */
-	uint32_t rgb;
-};
-
-/* Palette letters, the fully saturated colours (and black, white) - in
- * 3-bit form, bit 0 red, bit 1 green, bit 2 blue. */
-static const char palette_letters[] = "krgybmcw";
-
 struct hub75_config {
 	/* The whole display - a grid of `grid_x` by `grid_y` panels, each
 	 * width / grid_x by height / grid_y. */
@@ -232,8 +168,8 @@ struct hub75_config {
 	enum hub75_chip chip;
 	/* Bits per colour channel, 1-MAX_DEPTH - bit planes, see hub75_isr(). */
 	uint8_t depth;
-	struct hub75_color color;
-	struct hub75_color off_color;
+	struct fxc_color color;
+	struct fxc_color off_color;
 	uint16_t brightness;
 };
 
@@ -480,90 +416,6 @@ static bool parse_protocol(const char *s, struct hub75_config *c)
 	return true;
 }
 
-/* "<effect>[:<speed>[:<palette>[:<scale>]]]" - one of `effects`, speed
- * 1-EFFECT_SPEED_MAX (none for a static one), palette up to PALETTE_MAX of
- * `palette_letters`, scale 1-SCALE_MAX, an empty part its default - or "#"
- * and up to 6 hex digits, 2 per channel, r then g then b - missing digits
- * are 0, same as nodem-esp32's "#iled" colours ("#f" is 0xf00000). */
-static bool parse_color(const char *s, struct hub75_color *out)
-{
-	if (s[0] != '#') {
-		char name[12], speed[4], palette[PALETTE_MAX + 1], scale[4];
-
-		if (!next_field(&s, ':', name, sizeof(name)) ||
-		    !next_field(&s, ':', speed, sizeof(speed)) ||
-		    !next_field(&s, ':', palette, sizeof(palette)) ||
-		    !next_field(&s, ':', scale, sizeof(scale)) || s != NULL) {
-			return false;
-		}
-
-		size_t i;
-
-		for (i = 0; i < ARRAY_SIZE(effects); i++) {
-			if (strcmp(name, effects[i].name) == 0) {
-				break;
-			}
-		}
-		if (i == ARRAY_SIZE(effects)) {
-			return false;
-		}
-
-		struct hub75_color c = {
-			.effect = effects[i].effect,
-			.speed = effects[i].speed,
-			.scale = SCALE_DEFAULT,
-		};
-		long v;
-
-		if (speed[0] != '\0') {
-			if (effects[i].speed == 0 || !parse_num(speed, 1, EFFECT_SPEED_MAX, &v)) {
-				return false;
-			}
-			c.speed = v;
-		}
-		for (const char *l = palette; *l; l++) {
-			const char *at = strchr(palette_letters, *l);
-
-			if (!at) {
-				return false;
-			}
-			c.palette[c.palette_len++] = at - palette_letters;
-		}
-		if (scale[0] != '\0') {
-			if (!parse_num(scale, 1, SCALE_MAX, &v)) {
-				return false;
-			}
-			c.scale = v;
-		}
-		*out = c;
-		return true;
-	}
-	if (strlen(s) > 7) {
-		return false;
-	}
-
-	uint32_t v = 0;
-	size_t n = 0;
-
-	for (s++; *s; s++, n++) {
-		char ch = *s;
-		uint32_t d;
-
-		if (ch >= '0' && ch <= '9') {
-			d = ch - '0';
-		} else if (ch >= 'a' && ch <= 'f') {
-			d = ch - 'a' + 10;
-		} else if (ch >= 'A' && ch <= 'F') {
-			d = ch - 'A' + 10;
-		} else {
-			return false;
-		}
-		v |= d << (20 - 4 * n);
-	}
-	*out = (struct hub75_color){ .effect = EFFECT_NONE, .rgb = v };
-	return true;
-}
-
 /* HUB75_DEFAULT, parsed - what every empty or missing field falls back
  * to. */
 static void hub75_default(struct hub75_config *c)
@@ -578,8 +430,8 @@ static void hub75_default(struct hub75_config *c)
 		.clock_khz = 500,
 		.chip = CHIP_SHIFT,
 		.depth = DEPTH_DEFAULT,
-		.color = { .effect = EFFECT_NONE, .rgb = 0xff0000 },
-		.off_color = { .effect = EFFECT_NONE, .rgb = 0x000000 },
+		.color = { .effect = FXC_NONE, .rgb = 0xff0000 },
+		.off_color = { .effect = FXC_NONE, .rgb = 0x000000 },
 		.brightness = 512,
 	};
 }
@@ -611,11 +463,11 @@ static int hub75_config_parse(const char *value, struct hub75_config *out)
 		return -EINVAL;
 	}
 	if (!next_field(&s, ',', field, sizeof(field)) ||
-	    (field[0] != '\0' && !parse_color(field, &c.color))) {
+	    (field[0] != '\0' && !fxc_parse(field, &c.color))) {
 		return -EINVAL;
 	}
 	if (!next_field(&s, ',', field, sizeof(field)) ||
-	    (field[0] != '\0' && !parse_color(field, &c.off_color))) {
+	    (field[0] != '\0' && !fxc_parse(field, &c.off_color))) {
 		return -EINVAL;
 	}
 	if (!next_field(&s, ',', field, sizeof(field)) ||
@@ -647,46 +499,6 @@ static int hub75_config_parse(const char *value, struct hub75_config *out)
 	return 1;
 }
 
-/* The inverse of parse_color() - an effect's parts only as far as one
- * isn't its default (an earlier part empty if it is, but a later one
- * isn't: "plasma::cg"). */
-static void format_color(const struct hub75_color *c, char *buf, size_t buf_len)
-{
-	if (c->effect == EFFECT_NONE) {
-		snprintf(buf, buf_len, "#%06x", (unsigned int)c->rgb);
-		return;
-	}
-	for (size_t i = 0; i < ARRAY_SIZE(effects); i++) {
-		if (effects[i].effect != c->effect) {
-			continue;
-		}
-
-		char speed[4] = "", palette[PALETTE_MAX + 1] = "", scale[4] = "";
-
-		if (c->speed != effects[i].speed) {
-			snprintf(speed, sizeof(speed), "%u", c->speed);
-		}
-		for (size_t j = 0; j < c->palette_len; j++) {
-			palette[j] = palette_letters[c->palette[j]];
-		}
-		palette[c->palette_len] = '\0';
-		if (c->scale != SCALE_DEFAULT) {
-			snprintf(scale, sizeof(scale), "%u", c->scale);
-		}
-
-		if (scale[0]) {
-			snprintf(buf, buf_len, "%s:%s:%s:%s", effects[i].name, speed, palette, scale);
-		} else if (palette[0]) {
-			snprintf(buf, buf_len, "%s:%s:%s", effects[i].name, speed, palette);
-		} else if (speed[0]) {
-			snprintf(buf, buf_len, "%s:%s", effects[i].name, speed);
-		} else {
-			snprintf(buf, buf_len, "%s", effects[i].name);
-		}
-		return;
-	}
-}
-
 /* Every part spelled out, presets expanded, so "#cfg" shows exactly what's
  * in use - same idea as nodem-esp32's "#iled" layout_to_csv(). */
 static void hub75_config_format(const struct hub75_config *c, char *buf, size_t buf_len)
@@ -700,10 +512,10 @@ static void hub75_config_format(const struct hub75_config *c, char *buf, size_t 
 		snprintf(chain, sizeof(chain), "%c%s", c->far_first ? 'f' : 'n',
 			 c->zigzag ? "z" : "");
 	}
-	char color[32], off_color[32];
+	char color[FXC_FORMAT_LEN], off_color[FXC_FORMAT_LEN];
 
-	format_color(&c->color, color, sizeof(color));
-	format_color(&c->off_color, off_color, sizeof(off_color));
+	fxc_format(&c->color, color, sizeof(color));
+	fxc_format(&c->off_color, off_color, sizeof(off_color));
 	snprintf(buf, buf_len, "%u:%u:%c%c:%ux%u%s,%u:%s:%u:%s:%u,%s,%s,%u", c->width,
 		 c->height, c->flip_x ? 'r' : 'l', c->flip_y ? 'b' : 't', c->grid_x, c->grid_y,
 		 c->serpentine ? "i" : "", c->scan, chain, c->clock_khz, chip_name(c->chip),
@@ -959,25 +771,7 @@ static uint32_t addr_mask(uint8_t row)
 	return mask;
 }
 
-/* Colours on their way to the panel: 8 bits per channel, red in bits 0-7,
- * green 8-15, blue 16-23 - already gamma-corrected (see gamma8), so linear
- * in light; spread() takes them down to the panel's depth. */
-#define RGB24(r, g, b) ((uint32_t)(r) | ((uint32_t)(g) << 8) | ((uint32_t)(b) << 16))
-
-/* Gamma 2 - (v / 255)^2, close enough to the usual 2.2 - so "#808080" (or
- * halfway through a blend) looks like about half brightness, not barely
- * dimmer than full. Computed, not a table: flash is tight. */
-static inline uint8_t gamma8(uint8_t v)
-{
-	return (v * v + 254) / 255;
-}
-
-static uint32_t color_rgb24(uint32_t rgb)
-{
-	return RGB24(gamma8(rgb >> 16), gamma8(rgb >> 8), gamma8(rgb));
-}
-
-/* RGB24() `rgb` the way `frame` holds it: each channel rounded to the
+/* FXC_RGB24() `rgb` the way `frame` holds it: each channel rounded to the
  * running depth's 2^depth levels, bit k of every channel's level into
  * byte k (bit plane k) - red bit 0, green 1, blue 2. */
 static uint64_t spread(uint32_t rgb)
@@ -998,334 +792,40 @@ static uint64_t spread(uint32_t rgb)
 	return planes;
 }
 
-/* --- colour effects, redrawn every FX_FRAME_MS while one is in use --- */
+/* --- colour effects (fx_color.c), redrawn every FX_FRAME_MS while one is in use --- */
 
 #define FX_FRAME_MS 40
-
-/* sin() over a quarter wave, 64 steps to it, scaled to +-127. */
-static const int8_t sin_quarter[65] = {
-	0,   3,   6,   9,   12,  16,  19,  22,  25,  28,  31,  34,  37,  40,  43,  46,  49,
-	51,  54,  57,  60,  63,  65,  68,  71,  73,  76,  78,  81,  83,  85,  88,  90,  92,
-	94,  96,  98,  100, 102, 104, 106, 107, 109, 111, 112, 113, 115, 116, 117, 118, 120,
-	121, 122, 122, 123, 124, 125, 125, 126, 126, 126, 127, 127, 127, 127,
-};
-
-/* sin(a * 2pi / 256) * 127. */
-static int sin8(uint8_t a)
-{
-	uint8_t i = a & 63;
-
-	switch (a >> 6) {
-	case 0:
-		return sin_quarter[i];
-	case 1:
-		return sin_quarter[64 - i];
-	case 2:
-		return -sin_quarter[i];
-	default:
-		return -sin_quarter[64 - i];
-	}
-}
-
-/* The effects' own palettes: the fully saturated colours around the
- * colour wheel (red, yellow, green, cyan, blue, magenta) for most, black to
- * white by heat for fire, the wheel and white for sparkle. */
-static const uint8_t wheel[] = { 0x1, 0x3, 0x2, 0x6, 0x4, 0x5 };
-static const uint8_t fire_heat[] = { 0x0, 0x1, 0x3, 0x7 };
-static const uint8_t sparkle_pool[] = { 0x1, 0x3, 0x2, 0x6, 0x4, 0x5, 0x7 };
-
-static void effect_palette(const struct hub75_color *c, const uint8_t **pal, uint8_t *n)
-{
-	if (c->palette_len) {
-		*pal = c->palette;
-		*n = c->palette_len;
-	} else if (c->effect == EFFECT_FIRE) {
-		*pal = fire_heat;
-		*n = ARRAY_SIZE(fire_heat);
-	} else if (c->effect == EFFECT_SPARKLE) {
-		*pal = sparkle_pool;
-		*n = ARRAY_SIZE(sparkle_pool);
-	} else {
-		*pal = wheel;
-		*n = ARRAY_SIZE(wheel);
-	}
-}
-
-/* A cheap integer hash (lowbias32) - fire and sparkle's randomness,
- * repeatable for the same inputs, so they need no per-pixel state. */
-static inline uint32_t hash3(uint32_t x, uint32_t y, uint32_t z)
-{
-	uint32_t h = x * 0x9E3779B1u ^ y * 0x85EBCA77u ^ z * 0xC2B2AE3Du;
-
-	h ^= h >> 16;
-	h *= 0x7feb352du;
-	h ^= h >> 15;
-	h *= 0x846ca68bu;
-	h ^= h >> 16;
-	return h;
-}
 
 /* Effect frames drawn so far - advanced by hub75_task() every FX_FRAME_MS
  * while an effect that moves is in use. */
 static uint32_t fx_frame;
 
-/* A configured colour as frame_draw_*() paint it, for the frame being
- * drawn (paint_of()) and the row being drawn (paint_row()). */
-struct paint {
-	enum hub75_effect effect;
-	/* EFFECT_NONE, "cycle" and "fade": the colour every pixel gets this
-	 * frame, spread(). */
-	uint64_t uniform;
-	/* Every other effect: its colours for this frame, spread() - 256
-	 * along the palette (looked up by hue or heat), or for "sparkle"
-	 * each palette colour at SPARKLE_STEPS levels. Built by paint_of(),
-	 * so a pixel costs one lookup, not a blend. */
-	const uint64_t *lut;
-	/* How far the effect has moved: fx_frame * speed. */
-	uint32_t t;
-	/* The colours it picks from - see pick() - and its size: pattern
-	 * coordinates are pixel coordinates times zoom / 256. */
-	const uint8_t *pal;
-	uint8_t n;
-	uint16_t zoom;
-	/* Per-row terms, set by paint_row(): the row in pattern
-	 * coordinates, and whatever else the effect needs once per row. */
-	int sy;
-	int row;
-};
-
-/* Palette colours `c0` -> `c1` (3-bit, each channel off or full), `f` of
- * 256 of the way, at `level` of 128 brightness - blended per channel in
- * 8 bits, then through gamma to the panel's 4, so the steps in between
- * look even. */
-static inline uint32_t blend(uint8_t c0, uint8_t c1, uint8_t f, uint8_t level)
+/* spread() as fx_color's pack function: every colour an effect can produce
+ * goes through it once, when its table is built. */
+static uint64_t spread_pack(uint32_t rgb24, void *ctx)
 {
-	uint8_t out[3];
-
-	for (int ch = 0; ch < 3; ch++) {
-		int a = (c0 >> ch) & 1 ? 255 : 0;
-		int b = (c1 >> ch) & 1 ? 255 : 0;
-		int v = (a * (256 - f) + b * f) >> 8;
-
-		out[ch] = gamma8((v * level) >> 7);
-	}
-	return RGB24(out[0], out[1], out[2]);
+	ARG_UNUSED(ctx);
+	return spread(rgb24);
 }
 
-/* A 0-255 value going once round - a hue - to the palette as a closed
- * loop of colour stops: the last one blends back into the first. */
-static inline uint32_t pick(const struct paint *p, uint8_t v)
-{
-	unsigned int pos = v * p->n;
-	unsigned int i = pos >> 8;
-
-	return blend(p->pal[i], p->pal[(i + 1) % p->n], pos & 0xff, 128);
-}
-
-/* A 0-255 value from one end to the other - a heat - to the palette as an
- * open ramp of colour stops, first to last. */
-static inline uint32_t pick_ramp(const struct paint *p, uint8_t v)
-{
-	if (p->n == 1) {
-		return blend(p->pal[0], p->pal[0], 0, 128);
-	}
-
-	unsigned int pos = v * (p->n - 1);
-	unsigned int i = pos >> 8;
-
-	return blend(p->pal[i], p->pal[MIN(i + 1, p->n - 1u)], pos & 0xff, 128);
-}
-
-#define SPARKLE_STEPS 32
-
-/* "sparkle"'s twinkle: brightness, of 128, `step` of SPARKLE_STEPS into
- * one - half a sine wave. */
-static inline uint8_t sparkle_level(int step)
-{
-	return (sin8(step * (128 / SPARKLE_STEPS)) * 128) / 127;
-}
-
-/* One table per colour field - see struct paint's `lut` - 256 entries
- * each, from hub75_arena. */
-#define PAINT_LUT_LEN 256
+/* One table per colour field - see fx_color.h's fxc_paint_init() - 256
+ * entries each, from hub75_arena. */
 static uint64_t *paint_luts[2];
 
 /* `c` for the frame about to be drawn, `slot` 0 for the lit pixels' colour,
  * 1 for the unlit ones' (each has its own table). */
-static struct paint paint_of(const struct hub75_color *c, int slot)
+static struct fxc_paint paint_of(const struct fxc_color *c, int slot)
 {
-	uint64_t *lut = paint_luts[slot];
-	struct paint p = {
-		.effect = c->effect,
-		.t = fx_frame * c->speed,
-		.zoom = c->scale ? (SCALE_DEFAULT << 8) / c->scale : 256,
-		.lut = lut,
-	};
+	struct fxc_paint p;
 
-	effect_palette(c, &p.pal, &p.n);
-
-	uint8_t ph = p.t;
-
-	switch (c->effect) {
-	case EFFECT_NONE:
-		p.uniform = spread(color_rgb24(c->rgb));
-		break;
-	case EFFECT_CYCLE:
-		/* Blending all the way round the palette. */
-		p.uniform = spread(pick(&p, ph));
-		break;
-	case EFFECT_FADE: {
-		/* Each palette colour in turn, fading in from black and out
-		 * again - half a sine wave of brightness per colour, 0 right
-		 * where the next one takes over. */
-		unsigned int pos = ph * p.n;
-		uint8_t i = pos >> 8;
-		int env = sin8((pos & 0xff) >> 1);
-
-		p.uniform = spread(blend(p.pal[i], p.pal[i], 0, (env * 128) / 127));
-		break;
-	}
-	case EFFECT_SPARKLE:
-		for (int i = 0; i < p.n; i++) {
-			for (int step = 0; step < SPARKLE_STEPS; step++) {
-				lut[i * SPARKLE_STEPS + step] =
-					spread(blend(p.pal[i], p.pal[i], 0, sparkle_level(step)));
-			}
-		}
-		break;
-	case EFFECT_FIRE:
-		for (int v = 0; v < 256; v++) {
-			lut[v] = spread(pick_ramp(&p, v));
-		}
-		break;
-	default:
-		for (int v = 0; v < 256; v++) {
-			lut[v] = spread(pick(&p, v));
-		}
-		break;
-	}
+	fxc_paint_init(&p, c, fx_frame, active.width, active.height, paint_luts[slot],
+		       spread_pack, NULL);
 	return p;
-}
-
-static inline int zoomed(const struct paint *p, int v)
-{
-	return (v * p->zoom) >> 8;
-}
-
-static bool color_moves(const struct hub75_color *c)
-{
-	return c->effect != EFFECT_NONE && c->speed != 0;
 }
 
 static bool effect_in_use(void)
 {
-	return color_moves(&active.color) || color_moves(&active.off_color);
-}
-
-/* The part of an effect that only depends on the row - once per row. */
-static void paint_row(struct paint *p, int y)
-{
-	uint8_t ph = p->t;
-
-	p->sy = zoomed(p, y);
-	switch (p->effect) {
-	case EFFECT_PLASMA:
-		p->row = sin8(p->sy * 7 - 2 * ph);
-		break;
-	case EFFECT_FIRE:
-		/* Rows up from the bottom - in pixels, it fades by those. */
-		p->row = active.height - 1 - y;
-		break;
-	case EFFECT_RIPPLE:
-		p->row = zoomed(p, abs(y - active.height / 2));
-		break;
-	default:
-		p->row = 0;
-		break;
-	}
-}
-
-/* Pixel (x, y) of the display in effect `p`'s colour, spread() - every
- * effect blends between its palette's colours (see pick(), paint_of()),
- * so they're gradients as fine as the panel's colour depth. */
-static uint64_t effect_at(const struct paint *p, int x, int y)
-{
-	uint8_t ph = p->t;
-	/* In pattern coordinates - <scale> stretches or shrinks it. */
-	int sx = zoomed(p, x);
-	int sy = p->sy;
-
-	switch (p->effect) {
-	case EFFECT_PLASMA: {
-		/* Plasma: a few sine waves over x, y and x + y, each drifting
-		 * with the phase, summed and taken as a hue. */
-		int v = sin8(sx * 5 + ph) + p->row + sin8((sx + sy) * 4 + ph);
-
-		return p->lut[(uint8_t)((v >> 1) + ph)];
-	}
-	case EFFECT_STRIPES:
-		/* Diagonal bands moving along themselves - a barber pole. */
-		return p->lut[(uint8_t)((sx + sy) * 8 - ph)];
-	case EFFECT_WAVE:
-		/* Horizontal bands, bent up and down by a sine wave running
-		 * along them - a flag. */
-		return p->lut[(uint8_t)(sy * 8 + (sin8(sx * 8 + ph) >> 2))];
-	case EFFECT_SCROLL:
-		/* Vertical bands sliding sideways. */
-		return p->lut[(uint8_t)(sx * 4 - ph)];
-	case EFFECT_CYCLE:
-	case EFFECT_FADE:
-		/* One colour for every pixel - worked out once per frame, see
-		 * paint_of(). */
-		return p->uniform;
-	case EFFECT_GRADIENT:
-		/* A diagonal rainbow, standing still. */
-		return p->lut[(uint8_t)((sx + sy) * 4)];
-	case EFFECT_RIPPLE: {
-		/* Rings moving out from the centre - distance by
-		 * max + min * 3/8 (within a few percent of the real one, no
-		 * square root). */
-		int dx = zoomed(p, abs(x - active.width / 2));
-		int dy = p->row;
-		int d = MAX(dx, dy) + (MIN(dx, dy) * 3) / 8;
-
-		return p->lut[(uint8_t)(d * 12 - ph)];
-	}
-	case EFFECT_FIRE: {
-		/* Heat: random cells of 2x2 (pattern) pixels rising with time,
-		 * fading towards the top, plus a per-pixel flicker - along the
-		 * palette by it, coldest first (black, red, yellow, white by
-		 * default). */
-		int up = p->row;
-		uint32_t rise = p->t / 4;
-		int cell = hash3(sx >> 1, (zoomed(p, up) + rise) >> 1, 0) & 0xff;
-		int flicker = (int)(hash3(x, up, p->t) & 0x3f) - 32;
-		int heat = cell * (active.height - up) / active.height + flicker +
-			   (up < 2 ? 80 : 0);
-
-		return p->lut[CLAMP(heat, 0, 255)];
-	}
-	case EFFECT_SPARKLE: {
-		/* Every pixel twinkling on its own: fading in and out again
-		 * (32 steps of the phase), its own random time to start, in a
-		 * new random palette colour every time. */
-		uint32_t seed = hash3(sx, sy, 1);
-		uint32_t local = p->t + (seed & 0xff);
-		uint32_t r = hash3(sx, sy, (local / SPARKLE_STEPS) + 2);
-		unsigned int i = (((r >> 8) & 0xff) * p->n) >> 8;
-
-		return p->lut[i * SPARKLE_STEPS + local % SPARKLE_STEPS];
-	}
-	case EFFECT_NONE:
-	default:
-		return p->uniform;
-	}
-}
-
-/* Pixel (x, y) in `p`'s colour, spread(). */
-static inline uint64_t paint_at(const struct paint *p, int x, int y)
-{
-	return p->effect == EFFECT_NONE ? p->uniform : effect_at(p, x, y);
+	return fxc_moves(&active.color) || fxc_moves(&active.off_color);
 }
 
 /* Per row block (the rows of a panel half sharing one row address, in
@@ -1452,19 +952,19 @@ static void frame_draw_fallback(int phase)
 {
 	const int w = active.width;
 	const int h = active.height;
-	struct paint on = paint_of(&active.color, 0);
-	struct paint off = paint_of(&active.off_color, 1);
+	struct fxc_paint on = paint_of(&active.color, 0);
+	struct fxc_paint off = paint_of(&active.off_color, 1);
 
 	for (int y = 0; y < h; y++) {
 		struct frame_row r = frame_locate_row(y);
 
-		paint_row(&on, y);
-		paint_row(&off, y);
+		fxc_paint_row(&on, y);
+		fxc_paint_row(&off, y);
 		for (int x = 0; x < w; x++) {
 			bool edge = x == 0 || y == 0 || x == w - 1 || y == h - 1;
 			bool lit = edge && (x + y + phase) % 2 == 0;
 
-			frame_row_set(&r, x, paint_at(lit ? &on : &off, x, y));
+			frame_row_set(&r, x, fxc_paint_at(lit ? &on : &off, x, y));
 		}
 	}
 }
@@ -1529,8 +1029,8 @@ static bool frame_draw_nodem(bool force)
 {
 	const int w = active.width;
 	const int h = active.height;
-	struct paint on = paint_of(&active.color, 0);
-	struct paint off = paint_of(&active.off_color, 1);
+	struct fxc_paint on = paint_of(&active.color, 0);
+	struct fxc_paint off = paint_of(&active.off_color, 1);
 
 	display_fb_lock();
 	if (!nodem_fb || !nodem.hub75.present) {
@@ -1549,8 +1049,8 @@ static bool frame_draw_nodem(bool force)
 	for (int y = 0; y < h; y++) {
 		struct frame_row r = frame_locate_row(y);
 
-		paint_row(&on, y);
-		paint_row(&off, y);
+		fxc_paint_row(&on, y);
+		fxc_paint_row(&off, y);
 
 		display_fb_lock();
 
@@ -1576,7 +1076,7 @@ static bool frame_draw_nodem(bool force)
 
 		if (fy < 0 || fy >= fb_h) {
 			for (int x = 0; x < w; x++) {
-				frame_row_set(&r, x, paint_at(&off, x, y));
+				frame_row_set(&r, x, fxc_paint_at(&off, x, y));
 			}
 		} else {
 			/* Row-major, no per-row padding - see
@@ -1590,23 +1090,23 @@ static bool frame_draw_nodem(bool force)
 				 * every other), not the configured one - that
 				 * only paints what's off: outside the
 				 * framebuffer or transparent. */
-				if (fx >= 0 && nodem_fb_opaque(nodem_fb, row_bit + fx)) {
+				if (fx >= 0 && nodem_fb_opaque(nodem_fb, &nodem, row_bit + fx)) {
 					uint8_t c[3];
 
 					nodem_fb_rgb(nodem_fb, row_bit + fx, c);
 					frame_row_set(&r, x,
-						      spread(RGB24(gamma8(c[0]), gamma8(c[1]),
-								   gamma8(c[2]))));
+						      spread(FXC_RGB24(fxc_gamma8(c[0]), fxc_gamma8(c[1]),
+								   fxc_gamma8(c[2]))));
 				} else {
-					frame_row_set(&r, x, paint_at(&off, x, y));
+					frame_row_set(&r, x, fxc_paint_at(&off, x, y));
 				}
 #else
 				bool lit = false;
 
 				if (fx >= 0) {
-					lit = nodem_fb_lit(nodem_fb, row_bit + fx);
+					lit = nodem_fb_lit(nodem_fb, &nodem, row_bit + fx);
 				}
-				frame_row_set(&r, x, paint_at(lit ? &on : &off, x, y));
+				frame_row_set(&r, x, fxc_paint_at(lit ? &on : &off, x, y));
 #endif
 			}
 		}
@@ -1813,7 +1313,7 @@ static size_t align8(size_t n)
  * blank, see pwm_setup()). False if not even one does. */
 static bool hub75_alloc(void)
 {
-	const size_t lut_bytes = 2 * align8(PAINT_LUT_LEN * sizeof(uint64_t));
+	const size_t lut_bytes = 2 * align8(FXC_LUT_LEN * sizeof(uint64_t));
 	const size_t pos_bytes = align8(row_blocks * active.width * sizeof(uint16_t));
 	const size_t cols_bytes = align8(active.width * sizeof(int16_t));
 

@@ -113,24 +113,10 @@
  *   Presets set every part (500 kHz, "shift", 4 bits).
  * - <color>/<off_color>: for lit/unlit pixels, "#rrggbb" (shorter is
  *   fine - missing digits are 0) or an effect, "<effect>[:<speed>]":
- *   "plasma" (moving waves of colour, formerly "rainbow"), "stripes"
- *   (diagonal, scrolling - a barber pole), "wave" (horizontal bands waving
- *   like a flag), "scroll"
- *   (vertical bands sliding sideways), "cycle" (one colour for the whole
- *   panel, blending round the wheel), "fade" (each colour in turn, fading
- *   in from black and out again), "fire" (flickering red/yellow/white
- *   rising from the bottom), "sparkle" (every pixel twinkling - fading in and out in a
- *   random colour, at its own time), "ripple" (rings spreading from the centre) or "gradient"
- *   (a still diagonal rainbow). The full form is
- *   "<effect>[:<speed>[:<palette>[:<scale>]]]", an empty part its
- *   default: <speed> (1-32, default per effect - none for "gradient") is
- *   how far it moves per frame, at 25 frames a second; <palette> (up to 8
- *   of k r g y b m c w - black, red, green, yellow, blue, magenta, cyan,
- *   white) the colours it blends between, in order and in equal shares,
- *   as a loop - "fire": a ramp, coldest first - repeats allowed (default: the six colours of the wheel; for "fire" "kryw",
- *   coldest to hottest; for "sparkle" the wheel and white); <scale> (1-32,
- *   default 8) the pattern's size, larger stretching it. E.g.
- *   "ripple:4:rb", "plasma::cg:16", "fire:::4".
+ *   "plasma", "stripes", "wave", "scroll", "cycle", "fade", "fire",
+ *   "sparkle", "ripple" or "gradient", with optional speed, palette and
+ *   scale - the syntax and the effects are fx_color.h's, which parses and
+ *   draws them. E.g. "ripple:4:rb", "plasma::cg:16", "fire:::4".
  *   "#rrggbb" and the effects' blends go through gamma 2 to <depth> bits
  *   per channel - at depth 1, every blend is back to bands of the palette's
  *   colours.
