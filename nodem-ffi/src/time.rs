@@ -41,11 +41,12 @@ pub struct Time;
 
 pub const INDEX: usize = virtmach::interrupts::time::INDEX as usize;
 
-/// Interval from the (seconds, milliseconds) arguments, None if either is negative.
-fn interval(vm: &mut VirtMach) -> Option<u32> {
+/// Interval from the (seconds, milliseconds) arguments, None if either is negative. Sets
+/// InterruptError with `message` for function `op` in that case.
+fn interval(vm: &mut VirtMach, op: VMAtom, message: &'static str) -> Option<u32> {
     let (seconds, milliseconds) = (vm.stack_pop(), vm.stack_pop());
     if seconds < 0 || milliseconds < 0 {
-        vm.error = RuntimeError::InterruptError;
+        vm.error = RuntimeError::InterruptError(virtmach::interrupts::time::NAME, op, message);
         return None;
     }
     Some(seconds as u32 * 1000 + milliseconds as u32)
@@ -63,14 +64,18 @@ impl SoftInterrupt for Time {
     }
 
     fn call(&mut self, vm: &mut VirtMach) {
-        match vm.stack_pop() {
+        let op = vm.stack_pop();
+        match op {
             0 => {
-                if let Some(ms) = interval(vm) {
+                if let Some(ms) = interval(vm, op, virtmach::msg::INTERVAL) {
                     sleep_until(vm, now().wrapping_add(ms));
                 }
             }
             1 => {
-                let Some(ms) = interval(vm) else { return };
+                let Some(ms) = interval(vm, op, virtmach::msg::INTERVAL) else {
+                    vm.stack_push(0);
+                    return;
+                };
                 let deadline = LAST_UNTIL.load(Relaxed).wrapping_add(ms);
                 if reached(deadline) {
                     // too late: no catching up, the next interval counts from now
@@ -83,7 +88,7 @@ impl SoftInterrupt for Time {
                 }
             }
             3 => {
-                if let Some(ms) = interval(vm) {
+                if let Some(ms) = interval(vm, op, virtmach::msg::NEG_TICK) {
                     TICK_MS.store(if ms == 0 { DEFAULT_TICK_MS } else { ms }, Relaxed);
                 }
             }
@@ -99,7 +104,7 @@ impl SoftInterrupt for Time {
                     vm.stack_push(0);
                 }
             }
-            _ => vm.error = RuntimeError::UnimplementedInterruptFunc,
+            _ => vm.error = RuntimeError::UnimplementedInterruptFunc(virtmach::interrupts::time::NAME, op),
         }
     }
 }
